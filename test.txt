@@ -1,0 +1,394 @@
+#!/usr/bin/env bash
+#
+# vcf_recon.sh - Passive/active RECON & ENUMERATION helper for an authorized
+#                pentest of VMware SDDC Manager and Aria Operations for Logs
+#                (formerly vRealize Log Insight).
+#
+# SCOPE OF THIS SCRIPT (deliberately limited):
+#   - Reachability + port discovery
+#   - TLS/cipher/cert inspection
+#   - HTTP/API surface fingerprinting (unauthenticated, banner-level only)
+#   - Version detection mapped to KNOWN CVEs (REPORTING ONLY - no exploitation)
+#   - Log Insight node-role + Thrift-port EXPOSURE check (connectivity only)
+#   - SDDC Manager RBAC enumeration using ISSUED credentials (read/probe only)
+#
+# WHAT THIS SCRIPT DOES NOT DO (by design):
+#   - No exploitation, no auth bypass, no deserialization payloads,
+#     no IP spoofing, no file-write/RCE, no credential brute force.
+#   Those steps are performed and documented MANUALLY against the checklist.
+#
+# NOTE ON THE RBAC MODULE:
+#   It authenticates with credentials YOU were issued for the engagement and
+#   enumerates roles/users/permissions, then performs READ-ONLY probes of a
+#   few privileged endpoints to observe whether authorization is enforced
+#   (200 vs 403). It does not create, modify, escalate, or delete anything.
+#
+# REQUIREMENTS: bash, nmap, openssl, curl, jq (optional), dig (optional)
+# AUTHORIZATION: Only run against systems you are explicitly contracted to test.
+#
+set -uo pipefail
+
+# ---------------------------------------------------------------------------
+# Config / args
+# ---------------------------------------------------------------------------
+SDDC_HOST=""
+LI_HOSTS=()
+OUTDIR="vcf_recon_$(date +%Y%m%d_%H%M%S)"
+TIMEOUT=8
+SDDC_USER=""        # RBAC module: issued username (password prompted, never on CLI)
+DO_RBAC=0
+
+usage() {
+  cat <<EOF
+Usage: $0 -s <sddc_manager_host> [-l <loginsight_host>]... [-u <rbac_user>] [-o outdir]
+
+  -s   SDDC Manager FQDN or IP (required)
+  -l   Log Insight / Aria Ops for Logs node (repeatable; list ALL cluster nodes)
+  -u   SDDC Manager username for the RBAC module (ISSUED creds; password is
+       prompted interactively, never passed on the command line). Omit to skip RBAC.
+  -o   Output directory (default: timestamped)
+  -h   Help
+
+Examples:
+  # Recon only (no auth):
+  $0 -s sddc.mgmt.lab -l li-master.mgmt.lab -l li-worker1.mgmt.lab -o engagement01
+
+  # Recon + authenticated RBAC enumeration:
+  $0 -s sddc.mgmt.lab -u admin@local -o engagement01
+EOF
+  exit 1
+}
+
+while getopts ":s:l:u:o:h" opt; do
+  case $opt in
+    s) SDDC_HOST="$OPTARG" ;;
+    l) LI_HOSTS+=("$OPTARG") ;;
+    u) SDDC_USER="$OPTARG"; DO_RBAC=1 ;;
+    o) OUTDIR="$OPTARG" ;;
+    h) usage ;;
+    *) usage ;;
+  esac
+done
+
+[[ -z "$SDDC_HOST" ]] && usage
+
+mkdir -p "$OUTDIR"
+LOG="$OUTDIR/recon.log"
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+c_red=$'\e[31m'; c_grn=$'\e[32m'; c_yel=$'\e[33m'; c_cyn=$'\e[36m'; c_rst=$'\e[0m'
+
+log()  { echo "[$(date +%H:%M:%S)] $*" | tee -a "$LOG"; }
+hdr()  { echo -e "\n${c_cyn}=== $* ===${c_rst}" | tee -a "$LOG"; }
+warn() { echo -e "${c_yel}[!] $*${c_rst}" | tee -a "$LOG"; }
+note() { echo -e "${c_grn}[+] $*${c_rst}" | tee -a "$LOG"; }
+flag() { echo -e "${c_red}[FINDING] $*${c_rst}" | tee -a "$LOG"; }
+
+need() {
+  command -v "$1" >/dev/null 2>&1 || { warn "Missing tool: $1 (some checks skipped)"; return 1; }
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# Phase 0/1: Reachability
+# ---------------------------------------------------------------------------
+phase_reach() {
+  hdr "Phase 1 - Reachability"
+  for h in "$SDDC_HOST" "${LI_HOSTS[@]}"; do
+    if ping -c1 -W2 "$h" >/dev/null 2>&1; then
+      note "$h responds to ICMP"
+    else
+      warn "$h no ICMP (may be filtered; continuing with TCP checks)"
+    fi
+    if need dig; then
+      dig +short "$h" | tee -a "$OUTDIR/dns_$h.txt" >/dev/null 2>&1 || true
+    fi
+  done
+}
+
+# ---------------------------------------------------------------------------
+# Phase 1: Port discovery
+# ---------------------------------------------------------------------------
+phase_ports() {
+  hdr "Phase 1 - Port discovery"
+  need nmap || { warn "nmap unavailable; skipping port scan"; return; }
+
+  # Common VCF / Log Insight management ports.
+  # 16520-16580 = Log Insight Thrift RPC range (exposure check only).
+  local ports="22,80,443,5480,9000,9543,9000-9100,16520-16580"
+
+  for h in "$SDDC_HOST" "${LI_HOSTS[@]}"; do
+    note "Scanning $h (this is a connectivity scan, no scripts)"
+    nmap -Pn -sT -p "$ports" --open -oN "$OUTDIR/nmap_$h.txt" "$h" 2>&1 | tee -a "$LOG"
+
+    # Thrift exposure heuristic for Log Insight nodes
+    if printf '%s\n' "${LI_HOSTS[@]}" | grep -qx "$h"; then
+      if grep -qE '165[2-8][0-9]/tcp +open' "$OUTDIR/nmap_$h.txt" 2>/dev/null; then
+        flag "$h: Log Insight Thrift port(s) reachable from this host."
+        warn "  -> Thrift RPC should be restricted to cluster nodes only."
+        warn "  -> Relevant to VMSA-2023-0001 chain & CVE-2023-34051 IP-filter bypass."
+        warn "  -> VERIFY MANUALLY whether the filtering is IP-based (spoofable) per RoE."
+      fi
+    fi
+  done
+}
+
+# ---------------------------------------------------------------------------
+# Phase 1/4: TLS + certificate inspection
+# ---------------------------------------------------------------------------
+phase_tls() {
+  hdr "Phase 1/4 - TLS & certificate inspection"
+  need openssl || return
+
+  for h in "$SDDC_HOST" "${LI_HOSTS[@]}"; do
+    local out="$OUTDIR/tls_$h.txt"
+    note "TLS inspection: $h:443"
+
+    # Cert details
+    echo | timeout "$TIMEOUT" openssl s_client -connect "$h:443" -servername "$h" 2>/dev/null \
+      | openssl x509 -noout -subject -issuer -dates -ext subjectAltName > "$out" 2>/dev/null
+
+    if [[ -s "$out" ]]; then
+      cat "$out" | tee -a "$LOG"
+      # Self-signed heuristic: subject == issuer
+      local subj iss
+      subj=$(grep -i '^subject' "$out" | sed 's/^subject=//I')
+      iss=$(grep -i '^issuer'  "$out" | sed 's/^issuer=//I')
+      if [[ -n "$subj" && "$subj" == "$iss" ]]; then
+        flag "$h: certificate appears SELF-SIGNED (subject == issuer)."
+      fi
+    else
+      warn "$h: could not retrieve certificate"
+    fi
+
+    # Legacy protocol checks (flag if they NEGOTIATE)
+    for proto in tls1 tls1_1; do
+      if echo | timeout "$TIMEOUT" openssl s_client -connect "$h:443" -"$proto" 2>/dev/null \
+           | grep -q "BEGIN CERTIFICATE"; then
+        flag "$h: legacy ${proto} is ENABLED (should be disabled; VCF 9.0 defaults to TLS 1.3)."
+      fi
+    done
+  done
+}
+
+# ---------------------------------------------------------------------------
+# Phase 1: HTTP / API surface fingerprint (unauthenticated, banner-level)
+# ---------------------------------------------------------------------------
+phase_http() {
+  hdr "Phase 1 - HTTP/API surface fingerprint (unauthenticated)"
+  need curl || return
+
+  for h in "$SDDC_HOST" "${LI_HOSTS[@]}"; do
+    local out="$OUTDIR/http_$h.txt"
+    note "Fetching headers: https://$h"
+    curl -sk -m "$TIMEOUT" -D - "https://$h/" -o /dev/null 2>/dev/null | tee "$out" | tee -a "$LOG"
+
+    # Security header gaps (reporting only)
+    for hdrname in "Strict-Transport-Security" "X-Frame-Options" "Content-Security-Policy" "X-Content-Type-Options"; do
+      if ! grep -qi "^$hdrname:" "$out" 2>/dev/null; then
+        warn "$h: missing security header: $hdrname"
+      fi
+    done
+  done
+
+  # SDDC Manager OpenAPI spec is often retrievable; pull metadata only.
+  note "Probing SDDC Manager API root (metadata only): https://$SDDC_HOST/v1"
+  curl -sk -m "$TIMEOUT" "https://$SDDC_HOST/v1/system/health" -o "$OUTDIR/sddc_api_probe.txt" 2>/dev/null || true
+  [[ -s "$OUTDIR/sddc_api_probe.txt" ]] && head -c 400 "$OUTDIR/sddc_api_probe.txt" | tee -a "$LOG"
+}
+
+# ---------------------------------------------------------------------------
+# Phase 2: VERSION DETECTION -> CVE MAPPING (reporting only, NO exploitation)
+# ---------------------------------------------------------------------------
+phase_versions() {
+  hdr "Phase 2 - Version detection & CVE mapping (REPORTING ONLY)"
+  need curl || return
+
+  cat > "$OUTDIR/cve_reference.txt" <<'CVE'
+Aria Operations for Logs / vRealize Log Insight - KNOWN HIGH-IMPACT CVEs
+(Confirm the appliance build against vendor advisories; DO NOT exploit
+ outside an explicitly authorized & RoE-permitted engagement.)
+
+  VMSA-2023-0001  CVE-2022-31706  Directory traversal (unauth file injection)
+                  CVE-2022-31704  Broken access control
+                  CVE-2022-31711  Information disclosure (session/app info)
+                  -> Chainable to RCE via Thrift RPC arbitrary file write.
+
+  VMSA-2023-0007  CVE-2023-20864  Critical deserialization -> unauth RCE as root.
+                                  Only precondition: network access to appliance.
+
+  VMSA-2023-0021  CVE-2023-34051  Auth-bypass that DEFEATS the 2023-0001 patch.
+                                  Needs >=2 nodes (master/worker) + source-IP spoof,
+                                  because the patch filtered Thrift access by IP only.
+
+ACTION: Record the running build number from the UI/VAMI login banner and
+        compare against the fixed builds in each VMSA. Note exposure; the
+        actual exploit validation is performed manually per RoE.
+CVE
+
+  note "CVE reference written to $OUTDIR/cve_reference.txt"
+  cat "$OUTDIR/cve_reference.txt" | tee -a "$LOG"
+
+  # Attempt to grab a version/build banner WITHOUT authenticating.
+  for h in "${LI_HOSTS[@]}"; do
+    note "Grabbing version banner (unauth): $h"
+    curl -sk -m "$TIMEOUT" "https://$h/api/v1/version" -o "$OUTDIR/li_version_$h.txt" 2>/dev/null || true
+    if [[ -s "$OUTDIR/li_version_$h.txt" ]]; then
+      cat "$OUTDIR/li_version_$h.txt" | tee -a "$LOG"
+      warn "$h: compare the above build to the VMSA fixed-build list in cve_reference.txt"
+    else
+      warn "$h: version endpoint not reachable unauthenticated (record build manually from VAMI)"
+    fi
+  done
+}
+
+# ---------------------------------------------------------------------------
+# Phase 3: SDDC Manager RBAC enumeration (AUTHENTICATED, read/probe only)
+#
+# Uses ISSUED credentials to:
+#   1. Obtain a token via the documented /v1/tokens endpoint.
+#   2. Enumerate roles, users, and the caller's effective permissions.
+#   3. READ-ONLY probe a few privileged endpoints to record whether
+#      authorization is enforced for THIS account (200 vs 401/403).
+#
+# It never creates/modifies/deletes objects and never attempts escalation.
+# All privileged probes are GETs. Token is held in memory + a 0600 temp file
+# that is shredded on exit.
+# ---------------------------------------------------------------------------
+RBAC_TOKEN=""
+RBAC_TOKENFILE=""
+
+cleanup_rbac() {
+  [[ -n "$RBAC_TOKENFILE" && -f "$RBAC_TOKENFILE" ]] && { shred -u "$RBAC_TOKENFILE" 2>/dev/null || rm -f "$RBAC_TOKENFILE"; }
+}
+trap cleanup_rbac EXIT
+
+rbac_api() {
+  # rbac_api <http_method> <path>  -> prints "HTTP_CODE\n<body>"
+  local method="$1" path="$2"
+  curl -sk -m "$TIMEOUT" -X "$method" \
+    -H "Authorization: Bearer $RBAC_TOKEN" \
+    -H "Content-Type: application/json" \
+    -w $'\n%{http_code}' \
+    "https://$SDDC_HOST$path" 2>/dev/null
+}
+
+phase_rbac() {
+  [[ "$DO_RBAC" -ne 1 ]] && { warn "RBAC module skipped (no -u supplied)."; return; }
+  hdr "Phase 3 - SDDC Manager RBAC enumeration (authenticated, read-only)"
+  need curl || { warn "curl required for RBAC module"; return; }
+
+  warn "Using ISSUED credentials for $SDDC_USER. This module is read/probe only."
+  # Password prompted interactively; never on CLI, never logged.
+  local pw
+  read -r -s -p "Password for $SDDC_USER (input hidden): " pw; echo
+  [[ -z "$pw" ]] && { warn "No password entered; skipping RBAC."; return; }
+
+  # --- 1. Token acquisition (documented endpoint) ---
+  note "Requesting API token via /v1/tokens"
+  local token_resp
+  token_resp=$(curl -sk -m "$TIMEOUT" -X POST \
+    -H "Content-Type: application/json" \
+    -d "{\"username\":\"$SDDC_USER\",\"password\":\"$pw\"}" \
+    "https://$SDDC_HOST/v1/tokens" 2>/dev/null)
+  pw="";  # drop from memory asap
+
+  if need jq; then
+    RBAC_TOKEN=$(echo "$token_resp" | jq -r '.accessToken // empty' 2>/dev/null)
+  else
+    RBAC_TOKEN=$(echo "$token_resp" | grep -o '"accessToken"[^,]*' | sed 's/.*:"//;s/"//')
+  fi
+
+  if [[ -z "$RBAC_TOKEN" ]]; then
+    flag "Token acquisition FAILED for $SDDC_USER (check creds / lockout policy)."
+    warn "Raw response head: $(echo "$token_resp" | head -c 200)"
+    return
+  fi
+  note "Token acquired."
+  RBAC_TOKENFILE="$OUTDIR/.token"; ( umask 077; printf '%s' "$RBAC_TOKEN" > "$RBAC_TOKENFILE" )
+
+  # --- 2. Enumerate roles / users / my permissions (all GET) ---
+  local resp code body
+  for pair in \
+      "roles:/v1/roles" \
+      "users:/v1/users" \
+      "my-permissions:/v1/users/me" \
+      "domains:/v1/domains" ; do
+    local label="${pair%%:*}" path="${pair#*:}"
+    note "GET $path"
+    resp=$(rbac_api GET "$path")
+    code=$(echo "$resp" | tail -n1)
+    body=$(echo "$resp" | sed '$d')
+    echo "$body" > "$OUTDIR/rbac_${label}.json"
+    if [[ "$code" == "200" ]]; then
+      note "  $label -> 200 OK (saved rbac_${label}.json)"
+      if need jq && [[ "$label" == "roles" ]]; then
+        echo "$body" | jq -r '.elements[]?.name // empty' 2>/dev/null \
+          | sed 's/^/      role: /' | tee -a "$LOG"
+      fi
+    else
+      warn "  $label -> HTTP $code"
+    fi
+  done
+
+  # --- 3. Read-only authorization probes ---
+  # GET-only requests against privileged endpoints. We are recording whether
+  # THIS account is correctly allowed/denied -- NOT attempting to bypass it.
+  hdr "Phase 3 - Authorization boundary probes (GET-only)"
+  warn "Interpretation guide:"
+  warn "  403/401 on admin endpoints for a LOW-PRIV account = control working."
+  warn "  200 on admin endpoints for a LOW-PRIV account = FINDING (over-permissioned)."
+
+  for pair in \
+      "credentials-vault:/v1/credentials" \
+      "users-admin:/v1/users" \
+      "sddc-tasks:/v1/tasks" \
+      "system-settings:/v1/system/settings" \
+      "backups:/v1/system/backup-configuration" ; do
+    local label="${pair%%:*}" path="${pair#*:}"
+    resp=$(rbac_api GET "$path")
+    code=$(echo "$resp" | tail -n1)
+    case "$code" in
+      200) flag "Account CAN read '$label' ($path) -> verify this matches the role you were assigned." ;;
+      401|403) note "Account denied '$label' ($path) -> HTTP $code (expected for low-priv)." ;;
+      *) warn "'$label' ($path) -> HTTP $code (inconclusive; record manually)." ;;
+    esac
+  done
+
+  warn "NOTE: The credentials vault (/v1/credentials) governs fleet-wide secrets."
+  warn "      Any unexpected read access here is a high-severity finding (see checklist step 19)."
+  note "RBAC enumeration complete. Review rbac_*.json under $OUTDIR/."
+}
+
+
+phase_detection() {
+  hdr "Phase 5 - Logging/detection checklist (manual verification prompts)"
+  cat <<'CHK' | tee -a "$LOG"
+  [ ] Confirm ESXi/vCenter/SDDC Manager logs forward to an EXTERNAL SIEM.
+  [ ] Confirm SDDC Manager logs at /var/log/vmware/vcf/sddc-manager capture
+      LCM actions, logins, and config changes.
+  [ ] Confirm a compromised app-tier account cannot clear/rotate those logs.
+  [ ] If RCE is validated manually, confirm the documented 2023 IOCs fire in
+      the SIEM (purple-team check).
+CHK
+}
+
+# ---------------------------------------------------------------------------
+# Run
+# ---------------------------------------------------------------------------
+log "VCF recon starting. Target SDDC=$SDDC_HOST  LI nodes=${LI_HOSTS[*]:-none}"
+warn "Authorized testing only. This script performs NO exploitation."
+
+phase_reach
+phase_ports
+phase_tls
+phase_http
+phase_versions
+phase_rbac
+phase_detection
+
+hdr "Done"
+note "All output saved under: $OUTDIR/"
+note "Next: work the manual checklist (Phases 2/3 exploitation & RBAC) per your RoE."
